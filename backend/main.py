@@ -90,9 +90,8 @@ if _extra_origin:
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=_allowed_origins,
-    # Covers any localhost / 127.0.0.1 port (e.g. 5173, 5174, 5175) and Vercel preview/production domains
-    allow_origin_regex=r"^(https?://(localhost|127\.0\.0\.1)(:\d+)?|https://.*\.vercel\.app|https://.*\.vercel\.com)$",
+    allow_origins=["*"],
+    allow_origin_regex=r".*",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
