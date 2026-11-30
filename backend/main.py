@@ -22,6 +22,8 @@ from ai_diagnostics import (
 )
 
 from nutrition_engine import (
+    get_central_feed_mineral_specs,
+    calculate_diet_minerals_central,
     tempHumData,
     get_dew_point_from_humidity,
     get_metBWparam,
@@ -131,6 +133,9 @@ class AnimalItem(BaseModel):
     healthDiagnosis: Optional[str] = None
     diseases: Optional[List[str]] = None
     applyBcsConditioning: Optional[bool] = False
+    purpose: Optional[str] = "breeding"
+    workHours: Optional[float] = 0.0
+    workIntensity: Optional[str] = "medium"
 
 class FeedItem(BaseModel):
     id: Optional[str] = None
@@ -152,6 +157,7 @@ class NutritionRequest(BaseModel):
     selectedBreed: Optional[BreedInfo] = None
     heifersData: Optional[List[AnimalItem]] = []
     pregnantCategory: Optional[str] = "both"
+    pregnantData: Optional[List[AnimalItem]] = []
     firstTimeCattle: Optional[List[AnimalItem]] = []
     repeatCattle: Optional[List[AnimalItem]] = []
     lactatingData: Optional[List[AnimalItem]] = []
@@ -225,8 +231,9 @@ def calculate_feed_nutrition(req: NutritionRequest):
     # 3. Animal Groups & Grazing Parameters Setup
     # -----------------------------------------------------------------
     heifers = req.heifersData or []
+    extra_preg = req.pregnantData or []
     first_time_preg = req.firstTimeCattle or [] if req.pregnantCategory in ["firstTime", "both"] else []
-    repeat_preg = req.repeatCattle or [] if req.pregnantCategory in ["repeat", "both"] else []
+    repeat_preg = (req.repeatCattle or [] if req.pregnantCategory in ["repeat", "both"] else []) + extra_preg
     lactating = req.lactatingData or []
     dry_cows = req.dryCowsData or []
     bulls = req.bullsData or []
@@ -376,9 +383,14 @@ def calculate_feed_nutrition(req: NutritionRequest):
         rec["title"] = f"Dry Cow #{i+1} ({days} days dry)"
         animal_records.append(rec)
 
-    # Bulls
+    # Bulls (Preserving distinct Breeding vs Draft/Working categories - Issue 7)
     loc_bull, hrs_bull, dist_bull = get_grazing_params("bulls")
     for i, b in enumerate(bulls):
+        b_purp = str(getattr(b, "purpose", "breeding") or "breeding").strip()
+        b_hours = float(getattr(b, "workHours", 0.0) or 0.0)
+        b_intense = str(getattr(b, "workIntensity", "medium") or "medium")
+        is_working_bull = ("work" in b_purp.lower() or "draft" in b_purp.lower() or "draught" in b_purp.lower())
+
         rec = calculate_individual_bull(
             bw=b.weight,
             walking_km=dist_bull,
@@ -386,10 +398,14 @@ def calculate_feed_nutrition(req: NutritionRequest):
             nem_coeff=nem_coeff,
             mp_coeff=mp_coeff,
             thi_threshold=thi_threshold,
-            dmi_pct_bw=breed_bio.get("dmi_pct_bw", 0.022)
+            dmi_pct_bw=breed_bio.get("dmi_pct_bw", 0.022),
+            purpose=b_purp,
+            work_hours=b_hours,
+            work_intensity=b_intense
         )
-        rec["category"] = "bull"
-        rec["title"] = f"Bull #{i+1} ({b.weight:.0f} kg)"
+        rec["category"] = "workingBull" if is_working_bull else "breedingBull"
+        rec["purpose"] = b_purp
+        rec["title"] = f"{'Draft/Working' if is_working_bull else 'Breeding'} Bull #{i+1} ({b.weight:.0f} kg)"
         animal_records.append(rec)
 
     # -----------------------------------------------------------------
@@ -607,81 +623,43 @@ def calculate_feed_nutrition(req: NutritionRequest):
             "nelPerKgDm": float(me_val) * 0.66
         })
 
-        # Load accurate mineral values exclusively from consolidated_minerals.dat (Single Source of Truth)
-        matched_min = None
-        if not minerals_df.empty and "Ingredient" in minerals_df.columns:
-            # 1. Exact match first
-            for _, r in minerals_df.iterrows():
-                ing = str(r["Ingredient"]).strip().lower()
-                if ing == f_name_lower:
-                    matched_min = r
-                    break
-            # 2. Forage match for silage/fodder/grass/pasture to prevent matching grain
-            if matched_min is None and any(w in f_name_lower for w in ["silage", "fodder", "grass", "pasture"]):
-                for _, r in minerals_df.iterrows():
-                    ing = str(r["Ingredient"]).strip().lower()
-                    if ("zea mays" in ing or "grass" in ing or "clover" in ing or "silage" in ing) and any(w in ing for w in f_name_lower.split()):
-                        matched_min = r
-                        break
-            # 3. Substring match
-            if matched_min is None:
-                for _, r in minerals_df.iterrows():
-                    ing = str(r["Ingredient"]).strip().lower()
-                    if len(ing) > 3 and (ing in f_name_lower or f_name_lower in ing):
-                        matched_min = r
-                        break
-
-        if matched_min is not None:
-            try:
-                ca_pct = float(matched_min.get("Ca (%)", 0.35))
-                p_pct = float(matched_min.get("P (%)", 0.25))
-                na_pct = float(matched_min.get("Na (%)", 0.08))
-                k_pct = float(matched_min.get("K (%)", 1.20))
-            except Exception:
-                ca_pct, p_pct, na_pct, k_pct = 0.35, 0.25, 0.08, 1.20
-        else:
-            if grp in ["concentrate", "unconventional"]:
-                ca_pct, p_pct, na_pct, k_pct = 0.25, 0.65, 0.05, 1.20
-            elif grp == "dry":
-                ca_pct, p_pct, na_pct, k_pct = 0.35, 0.15, 0.08, 1.10
-            else: # green
-                ca_pct, p_pct, na_pct, k_pct = 0.45, 0.25, 0.08, 1.80
-
+        # Load accurate mineral values from single central engine (Issue 1)
+        central_spec = get_central_feed_mineral_specs(f.name, f.category or "", custom_dm=dm_p)
         feed_spec_obj = {
-            "caPct": ca_pct, "pPct": p_pct, "naPct": na_pct, "kPct": k_pct,
-            "dmPct": dm_p, "group": grp
+            "caPct": central_spec["caPct"],
+            "pPct": central_spec["pPct"],
+            "naPct": central_spec["naPct"],
+            "kPct": central_spec["kPct"],
+            "mgPct": central_spec["mgPct"],
+            "dmPct": central_spec["dmPct"],
+            "group": grp,
+            "specs": central_spec
         }
         feed_mineral_specs[f.name] = feed_spec_obj
+        feed_mineral_specs[f_name_lower] = feed_spec_obj
         if m.get("name"):
             feed_mineral_specs[m["name"]] = feed_spec_obj
-        feed_mineral_specs[f_name_lower] = feed_spec_obj
 
-    # Calculate exact current feed Calcium and Phosphorus supply (from single composition database)
+    # Calculate exact current feed Calcium and Phosphorus supply (Single Central Engine - Issue 1)
+    current_diet_min = calculate_diet_minerals_central([
+        {
+            "name": item["name"],
+            "category": item.get("category", ""),
+            "asFedKg": item.get("quantityKg", 0.0),
+            "dmKg": item.get("dmKg", 0.0),
+            "dmPct": item.get("dmPct", 0.0)
+        }
+        for item in feed_breakdown
+    ])
     for item in feed_breakdown:
-        specs = feed_mineral_specs.get(item["name"])
-        if specs is None:
-            name_l = item["name"].lower()
-            for k, v in feed_mineral_specs.items():
-                if k.lower() in name_l or name_l in k.lower():
-                    specs = v
-                    break
-        if specs is None:
-            cat = str(item.get("category", "")).lower()
-            name_l = item["name"].lower()
-            if "concentrate" in cat or "unconventional" in cat or "cake" in name_l or "pellet" in name_l or "bran" in name_l:
-                specs = {"caPct": 0.25, "pPct": 0.65, "naPct": 0.05, "kPct": 1.20}
-            elif "dry" in cat or "straw" in name_l or "bagasse" in name_l or "hay" in name_l:
-                specs = {"caPct": 0.35, "pPct": 0.15, "naPct": 0.08, "kPct": 1.10}
-            else:
-                specs = {"caPct": 0.45, "pPct": 0.25, "naPct": 0.08, "kPct": 1.80}
+        s = feed_mineral_specs.get(item["name"], feed_mineral_specs.get(item["name"].lower(), {}))
+        item["caPct"] = s.get("caPct", 0.35)
+        item["pPct"] = s.get("pPct", 0.15)
+        item["caG"] = round(item["dmKg"] * item["caPct"] * 10.0, 1)
+        item["pG"] = round(item["dmKg"] * item["pPct"] * 10.0, 1)
 
-        item["caPct"] = specs["caPct"]
-        item["pPct"] = specs["pPct"]
-        item["caG"] = round(item["dmKg"] * specs["caPct"] * 10.0 + 1e-6, 1)
-        item["pG"] = round(item["dmKg"] * specs["pPct"] * 10.0 + 1e-6, 1)
-
-    current_feed_ca_g = round(sum(item["caG"] for item in feed_breakdown), 1)
-    current_feed_p_g = round(sum(item["pG"] for item in feed_breakdown), 1)
+    current_feed_ca_g = current_diet_min["totals"]["Ca_g"]
+    current_feed_p_g = current_diet_min["totals"]["P_g"]
     current_pasture_ca_g = round(total_pasture_dm_kg * 0.35 * 10.0, 1)
     current_pasture_p_g = round(total_pasture_dm_kg * 0.25 * 10.0, 1)
     current_min_mix_g = float(getattr(req, "currentMineralMixtureG", 0.0) if hasattr(req, "currentMineralMixtureG") else 0.0)
@@ -919,8 +897,8 @@ def calculate_feed_nutrition(req: NutritionRequest):
             "record": a
         })
 
-    # 5. Breeding Bulls
-    bull_recs_animal = [rec for rec in animal_records if rec["category"] == "bull"]
+    # 5. Bulls (Breeding and Working/Draft Bulls)
+    bull_recs_animal = [rec for rec in animal_records if "bull" in rec.get("category", "").lower()]
     for i, (cow, a) in enumerate(zip(bulls, bull_recs_animal)):
         pasture_dm = calculate_scientific_pasture_intake(
             bw=cow.weight, hours=hrs_bull, grazing_system=loc_bull,
@@ -930,15 +908,19 @@ def calculate_feed_nutrition(req: NutritionRequest):
         trough_nel = max(0.1, round(a.get("nelMcal", a["meMcal"] * 0.66) - (pasture_dm * 1.32), 2))
         trough_cp = max(0.0, round(a["cpG"] - (pasture_dm * 100.0), 1))
 
+        is_work_bull = "working" in a.get("category", "").lower() or "draft" in a.get("purpose", "").lower()
+        bull_title = a.get("title") or (f"{'Draft/Working' if is_work_bull else 'Breeding'} Bull #{i+1}")
+        bull_cat = a.get("category", "breedingBull")
+
         bcs_val, mast_code, dis_list, prescription, mod_active, trough_dmi, trough_nel, trough_cp = _apply_health_and_bcs_to_entity(
-            cow, "bull", "Breeding Bull", 3.25, a, trough_dmi, trough_nel, trough_cp
+            cow, bull_cat, "Working Bull" if is_work_bull else "Breeding Bull", 3.25, a, trough_dmi, trough_nel, trough_cp
         )
 
         animal_entities.append({
             "id": f"bull_{i+1}",
             "index": i + 1,
-            "category": "bull",
-            "title": f"Breeding Bull #{i+1}",
+            "category": bull_cat,
+            "title": bull_title,
             "weightKg": cow.weight,
             "bcs": bcs_val,
             "mastitisStatus": mast_code,
@@ -1110,16 +1092,28 @@ def calculate_feed_nutrition(req: NutritionRequest):
             "mineralMixtureG": animal_min_g,
             "saltG": animal_salt_g,
             "waterLiters": anim_water,
+            "dmiRequiredKg": round(a["dmiKg"], 2),
+            "dmiSuppliedKg": round(tot_anim_dm + pasture_dm, 2),
             "dmiKg": round(a["dmiKg"], 2),
             "pastureDmKg": pasture_dm,
-            "caFromFeedG": round(ca_from_feed, 1),
-            "pFromFeedG": round(p_from_feed, 1),
-            "caRequiredG": a["caG"],
-            "pRequiredG": a["pG"],
+            "meRequiredMcal": round(a["meMcal"], 2),
             "meSuppliedMcal": round(tot_anim_me, 2),
+            "cpRequiredG": round(a["cpG"], 1),
             "cpSuppliedG": round(tot_anim_cp_g, 1),
+            "dcpRequiredG": round(a.get("dcpG", a["cpG"] * 0.60), 1),
+            "caRequiredG": round(a["caG"], 1),
+            "caFromFeedG": round(ca_from_feed, 1),
+            "caSuppliedG": round(ca_from_feed + (animal_min_g * 0.20), 1),
+            "pRequiredG": round(a["pG"], 1),
+            "pFromFeedG": round(p_from_feed, 1),
+            "pSuppliedG": round(p_from_feed + (animal_min_g * 0.10), 1),
             "ndfPct": round(tot_anim_ndf_g / max(1.0, tot_anim_dm * 10.0), 1),
             "ndfStatus": anim_ndf_status,
+            "dmiAdequacyPct": round(((tot_anim_dm + pasture_dm) / max(0.1, a["dmiKg"])) * 100.0, 1),
+            "meAdequacyPct": round((tot_anim_me / max(0.1, a["meMcal"])) * 100.0, 1),
+            "cpAdequacyPct": round((tot_anim_cp_g / max(0.1, a["cpG"])) * 100.0, 1),
+            "caAdequacyPct": round(((ca_from_feed + (animal_min_g * 0.20)) / max(0.1, a["caG"])) * 100.0, 1),
+            "pAdequacyPct": round(((p_from_feed + (animal_min_g * 0.10)) / max(0.1, a["pG"])) * 100.0, 1),
             "isFeasible": joint_opt["success"],
             "feasibilityStatus": "Feasible" if joint_opt["success"] else "Incomplete",
             "feasibilityMessage": joint_opt["statusMessage"]
@@ -1141,17 +1135,34 @@ def calculate_feed_nutrition(req: NutritionRequest):
             nem_maint = nem_coeff * (ent["weightKg"] ** 0.75)
             me_maint = nem_maint / 0.65
             me_surplus = max(0.0, tot_anim_me - me_maint)
-            # ICAR 2013 / NRC 2001: ~4.0 Mcal ME above maintenance yields 1 kg body frame gain
-            adg_g = int(round(min(950.0, max(250.0, (me_surplus / 4.0) * 1000.0)))) if tot_anim_me > 0 else 350
+            # Breed-specific physiological growth limits (ICAR 2013 standard - Issue 7)
+            breed_bname = str(req.selectedBreed.name if req.selectedBreed else "").lower()
+            if any(b in breed_bname for b in ["holstein", "jersey", "hf"]):
+                max_adg_cap = 750.0
+            elif "cross" in breed_bname:
+                max_adg_cap = 650.0
+            elif any(b in breed_bname for b in ["murrah", "jafrabadi", "mehsana", "buffalo"]):
+                max_adg_cap = 550.0
+            else: # Indigenous Zebu (Rathi, Gaolao, Gir, Sahiwal, etc.)
+                max_adg_cap = 480.0
+
+            # Only predict frame growth if energy and protein meet heifer requirements
+            if tot_anim_me >= (me_maint + 0.5) and tot_anim_cp_g >= (a.get("cpG", 800.0) * 0.90):
+                adg_g = int(round(min(max_adg_cap, max(250.0, (me_surplus / 4.5) * 1000.0))))
+                growth_status_text = f"+{adg_g} g/day frame growth (ICAR 2013)"
+            else:
+                adg_g = 0
+                growth_status_text = "Insufficient intake: growth suppressed until nutrient deficit is resolved"
+
             rem_wt = max(0.0, t_breeding_wt - ent["weightKg"])
             days_to_breed = int(round((rem_wt / (adg_g / 1000.0)))) if (rem_wt > 0 and adg_g > 0) else 0
-            months_to_breed = round(days_to_breed / 30.4, 1)
+            months_to_breed = round(days_to_breed / 30.4, 1) if days_to_breed > 0 else None
 
             entry["dailyWeightGainG"] = adg_g
             entry["targetBreedingWeightKg"] = t_breeding_wt
             entry["daysToBreedingWeight"] = days_to_breed
             entry["monthsToBreedingWeight"] = months_to_breed
-            entry["growthStatus"] = f"+{adg_g} g/day frame growth"
+            entry["growthStatus"] = growth_status_text
 
             heifer_animals.append(entry)
 
@@ -1201,15 +1212,27 @@ def calculate_feed_nutrition(req: NutritionRequest):
             preg_month = ent.get("pregMonth", 7)
             # Item 18: Projected calf birth weight based on dam mature breed size (~6.2% of dam mature BW)
             calf_birth_wt = round(target_mature_bw * 0.062, 1)
-            # Item 17: Gravid uterine daily tissue gain (surges in late gestation)
-            gravid_uterine_daily_g = 350 if int(preg_month) >= 8 else (220 if int(preg_month) >= 6 else 90)
+            # Stage-specific fetal & gravid uterine tissue accretion (NASEM 2021 / ICAR 2013 - Issue 7)
+            pm_val = int(preg_month or 7)
+            if pm_val >= 9:
+                fetal_daily_g = 380
+            elif pm_val == 8:
+                fetal_daily_g = 260
+            elif pm_val == 7:
+                fetal_daily_g = 160
+            elif pm_val == 6:
+                fetal_daily_g = 70
+            elif pm_val >= 4:
+                fetal_daily_g = 25
+            else:
+                fetal_daily_g = 10
 
             entry["pregMonth"] = ent["pregMonth"]
             entry["stage"] = ent["stage"]
             entry["type"] = ent["type"]
             entry["projectedCalfBirthWeightKg"] = calf_birth_wt
-            entry["fetalDailyGainG"] = gravid_uterine_daily_g
-            entry["gravidUterineGainG"] = gravid_uterine_daily_g
+            entry["fetalDailyGainG"] = fetal_daily_g
+            entry["gravidUterineGainG"] = int(round(fetal_daily_g * 1.5))
             entry["targetCalvingBcs"] = 3.5
             entry["pregnancyWellness"] = "Safe Ca:P (1.8:1) Prevents Milk Fever & Boosts Colostrum"
 
@@ -1378,50 +1401,40 @@ def calculate_feed_nutrition(req: NutritionRequest):
 
     # Calcium & Phosphorus exact reconciliation from recommended diet feeds (Single Equation Rule)
     # RecommendedDM_i = RecommendedAsFed_i * DM%_i / 100
-    # Ca_i = RecommendedDM_i * CaConc_i (g/kg DM)
-    # P_i = RecommendedDM_i * PConc_i (g/kg DM)
-    # RecommendedFeed = sum(Item)
-    # TotalRecommended = RecommendedFeed + MineralMix
-    rec_feed_ca_g = 0.0
-    rec_feed_p_g = 0.0
-    for rec in today_recommendations:
-        if rec.get("isPasture", False):
-            continue
-        fname = rec.get("name", "")
-        fcat = rec.get("category", "")
-        as_fed = float(rec.get("recommendedKg", 0.0))
-        dm_p = float(rec.get("dmPct", 25.0))
-        rec_dm = as_fed * (dm_p / 100.0)
+    # Calculate Recommended Feed Minerals via Central Engine (Issue 1)
+    rec_diet_min = calculate_diet_minerals_central([
+        {
+            "name": rec.get("name", ""),
+            "category": rec.get("category", ""),
+            "asFedKg": float(rec.get("recommendedKg", 0.0)),
+            "dmKg": float(rec.get("dmAllocatedKg", 0.0)),
+            "dmPct": float(rec.get("dmPct", 25.0))
+        }
+        for rec in today_recommendations if not rec.get("isPasture", False)
+    ])
+    rec_feed_ca_g = rec_diet_min["totals"]["Ca_g"]
+    rec_feed_p_g = rec_diet_min["totals"]["P_g"]
 
-        specs = feed_mineral_specs.get(fname)
-        if specs is None:
-            cat_lower = str(fcat).lower()
-            if "concentrate" in cat_lower or "unconventional" in cat_lower or "cake" in fname.lower() or "pellet" in fname.lower() or "bran" in fname.lower():
-                ca_conc_g_per_kg = 2.5
-                p_conc_g_per_kg = 6.5
-            elif "dry" in cat_lower or "straw" in fname.lower() or "bagasse" in fname.lower() or "hay" in fname.lower() or "stover" in fname.lower():
-                ca_conc_g_per_kg = 3.5
-                p_conc_g_per_kg = 1.5
-            else:
-                ca_conc_g_per_kg = 4.5
-                p_conc_g_per_kg = 2.5
-        else:
-            ca_conc_g_per_kg = specs["caPct"] * 10.0
-            p_conc_g_per_kg = specs["pPct"] * 10.0
+    # 2. Correct excessive mineral supplementation (Issue 2)
+    # Mineral_deficit = MAX(0, Requirement - Feed_supply)
+    # Supplement_amount_g = Mineral_deficit_g / Mineral_mass_fraction
+    ca_deficit_raw = max(0.0, round(float(total_herd_ca_required_g) - rec_feed_ca_g, 1))
+    p_deficit_raw = max(0.0, round(float(total_herd_p_required_g) - rec_feed_p_g, 1))
 
-        rec_feed_ca_g += rec_dm * ca_conc_g_per_kg
-        rec_feed_p_g += rec_dm * p_conc_g_per_kg
+    # ISI Type II mineral mixture provides 20% Ca (0.20) and 10% P (0.10)
+    needed_for_ca = int(round(ca_deficit_raw / 0.20)) if ca_deficit_raw > 0 else 0
+    needed_for_p = int(round(p_deficit_raw / 0.10)) if p_deficit_raw > 0 else 0
+    deficit_based_mix_g = max(needed_for_ca, needed_for_p)
 
-    rec_feed_ca_g = round(rec_feed_ca_g, 1)
-    rec_feed_p_g = round(rec_feed_p_g, 1)
-
-    # Mineral mix contribution: 20% Ca and 10% P
-    # If feed Ca or P alone leaves a deficit, dynamically adjust mineral mix so herd minerals are 100% met
-    ca_deficit_raw = max(0.0, float(total_herd_ca_required_g) - rec_feed_ca_g)
-    p_deficit_raw = max(0.0, float(total_herd_p_required_g) - rec_feed_p_g)
-    needed_for_ca = int(ca_deficit_raw / 0.20) if ca_deficit_raw > 0 else 0
-    needed_for_p = int(p_deficit_raw / 0.10) if p_deficit_raw > 0 else 0
-    mineral_mixture_g = max(mineral_mixture_g, needed_for_ca, needed_for_p)
+    # When feed already meets Ca & P, do NOT add arbitrary mineral mixture (Issue 2)
+    if ca_deficit_raw <= 0.05 and p_deficit_raw <= 0.05:
+        mineral_mixture_g = 0
+    else:
+        # Prevent mineral mixture from causing Ca > 140% or P > 130% surplus (matching safety Gate 5)
+        max_safe_mix_ca = int(round(max(0.0, (total_herd_ca_required_g * 1.40 - rec_feed_ca_g) / 0.20)))
+        max_safe_mix_p = int(round(max(0.0, (total_herd_p_required_g * 1.30 - rec_feed_p_g) / 0.10)))
+        max_safe_mix = max(0, min(max_safe_mix_ca, max_safe_mix_p))
+        mineral_mixture_g = min(deficit_based_mix_g, max_safe_mix)
 
     min_mix_ca_g = round(mineral_mixture_g * 0.20, 1)
     min_mix_p_g = round(mineral_mixture_g * 0.10, 1)
@@ -1632,6 +1645,9 @@ def calculate_feed_nutrition(req: NutritionRequest):
         "totalHerdWeightKg": round(total_weight, 1),
         "milkProductionLiters": round(total_act_milk, 1),
         "totalEstimatedDmiReqKg": total_herd_dmi_required_kg,
+        "requiredDMIKg": total_herd_dmi_required_kg,
+        "requiredCrudeProteinG": total_herd_cp_required_g,
+        "allSolvedAnimals": all_solved_animals,
         "temperatureC": temp,
         "humidityPct": round(rel_hum, 1),
         "waterAvailableLiters": available_water,
@@ -1827,12 +1843,12 @@ def calculate_feed_nutrition(req: NutritionRequest):
     ca_pct = round((total_rec_ca_g / ca_req_g) * 100) if ca_req_g > 0 else 100
     p_pct = round((total_rec_p_g / p_req_g) * 100) if p_req_g > 0 else 100
 
-    if ca_balance < -0.5:
+    if ca_pct < 95 and ca_balance < -2.0:
         ca_status_desc = f"Deficit (-{abs(ca_balance)}g)"
     else:
         ca_status_desc = f"Adequate (Feed: {rec_feed_ca_g:.1f}g + Mix: {min_mix_ca_g:.1f}g = {total_rec_ca_g:.1f}g)"
 
-    if p_balance < -0.5:
+    if p_pct < 95 and p_balance < -2.0:
         p_status_desc = f"Deficit (-{abs(p_balance)}g)"
     else:
         p_status_desc = f"Adequate (Feed: {rec_feed_p_g:.1f}g + Mix: {min_mix_p_g:.1f}g = {total_rec_p_g:.1f}g)"
@@ -2012,25 +2028,56 @@ def calculate_feed_nutrition(req: NutritionRequest):
         "detail": f"Ca: {total_rec_ca_g:.1f}g ({ca_ratio*100:.0f}%) | P: {total_rec_p_g:.1f}g ({p_ratio*100:.0f}%)"
     })
 
-    # 6. Ingredient limits safe (Fix 2: Prevent >40% concentrate DMI across ALL animals)
+    # 6. Ingredient limits safe (Issue 4: Evaluate EVERY ingredient and EVERY animal)
+    # Formula: Ingredient_inclusion_percent = Ingredient_DM / Total_animal_DM * 100
     limits_safe = True
+    ingredient_limit_failures = []
+    feed_cat_lookup = {f.name: (f.category or "") for f in (req.selectedFeeds or [])}
     for anim in all_solved_animals:
-        mol_fresh = anim.get("feedIngredients", {}).get("Cane Molasses", 0.0)
+        anim_dmi = float(anim.get("dmiKg", 10.0))
+        feed_dm_map = anim.get("feedDm", {})
+        feed_fresh_map = anim.get("feedIngredients", {})
+
+        # Check Molasses absolute cap
+        mol_fresh = feed_fresh_map.get("Cane Molasses", 0.0)
         if mol_fresh > 1.05:
             limits_safe = False
-            safety_failure_reasons.append(f"Toxic Limit: {anim['title']} allocated {mol_fresh:.1f}kg Cane Molasses (Max safe 1.0kg/head).")
+            ingredient_limit_failures.append(f"Toxic Limit: {anim['title']} allocated {mol_fresh:.1f}kg Cane Molasses (Max safe 1.0kg/head).")
+
+        # Check total concentrate cap (40% DMI)
         conc_dm = anim.get("concentrateDmKg", 0.0)
-        dmi = anim.get("dmiKg", 10.0)
-        conc_dm_pct = (conc_dm / dmi * 100.0) if dmi > 0 else 0.0
+        conc_dm_pct = (conc_dm / max(0.1, anim_dmi) * 100.0) if anim_dmi > 0 else 0.0
         if conc_dm_pct > 40.05:
             limits_safe = False
-            safety_failure_reasons.append(f"Concentrate Overload: {anim['title']} concentrate ratio ({conc_dm_pct:.1f}%) exceeds safe 40% DMI limit (Acidosis Risk).")
+            excess_conc_dm = conc_dm - (anim_dmi * 0.40)
+            ingredient_limit_failures.append(f"Concentrate Overload: {anim['title']} concentrate ratio ({conc_dm_pct:.1f}%) exceeds safe 40% DMI limit (Acidosis Risk). Excess: {excess_conc_dm:.2f} kg DM.")
+
+        # Check individual ingredient inclusion limits for EVERY feed
+        for fname, f_dm in feed_dm_map.items():
+            if f_dm <= 0.005:
+                continue
+            f_cat = feed_cat_lookup.get(fname, "")
+            max_pct = get_feed_max_inclusion_pct(fname, f_cat, anim.get("category", ""))
+            actual_pct = (f_dm / max(0.1, anim_dmi)) * 100.0
+            if actual_pct > (max_pct + 0.5):
+                limits_safe = False
+                excess_dm = max(0.0, f_dm - (anim_dmi * (max_pct / 100.0)))
+                f_fresh = feed_fresh_map.get(fname, 0.0)
+                dm_frac = (f_dm / max(0.01, f_fresh)) if f_fresh > 0 else 0.88
+                excess_fresh = excess_dm / max(0.1, dm_frac)
+                ingredient_limit_failures.append(
+                    f"Unsafe Inclusion: {anim['title']} allocated {fname} at {actual_pct:.1f}% DMI "
+                    f"(Permitted limit: {max_pct:.0f}% DMI). Excess: {excess_dm:.2f} kg DM ({excess_fresh:.2f} kg fresh)."
+                )
+
     if not limits_safe:
         safety_gate_passed = False
+        for fail_msg in ingredient_limit_failures:
+            safety_failure_reasons.append(fail_msg)
     safety_gate_checks.append({
         "gate": "Ingredient limits safe?",
         "passed": limits_safe,
-        "detail": "Molasses <= 1.0 kg/head, Concentrate <= 40% DMI across all cattle" if limits_safe else "Unsafe inclusion levels detected"
+        "detail": "All ingredients within validated biological inclusion thresholds (Bagasse <=15-20%, Straw <=30-35%, Conc <=40%, Molasses <=1kg)" if limits_safe else ingredient_limit_failures[0]
     })
 
     # 7. Animal totals = farm totals
@@ -2056,35 +2103,23 @@ def calculate_feed_nutrition(req: NutritionRequest):
         "detail": f"Available: {available_water:.0f} L vs Required: {total_fwi_required_liters:.0f} L"
     })
 
-    # Determine overall status and icon strictly based on safety gate (Fix 1 & Problem 4: Do not output incomplete or unsafe ration as final):
-    if not ration_feasible or not limits_safe:
-        overall_status = "No feasible ration possible" if not ration_feasible else "Unsafe inclusion limits detected"
+    # Determine overall status strictly based on safety gate (Issue 8: BALANCED vs UNBALANCED)
+    if not safety_gate_passed or not ration_feasible:
+        overall_status = "UNBALANCED"
         overall_icon = "critical"
         is_approved = False
-        is_provisional = True
-        approval_badge = "REJECTED — INFEASIBLE RATION"
-        overall_reason = f"{safety_failure_reasons[0] if safety_failure_reasons else (missing_nutrients[0]['advice'] if missing_nutrients else 'Selected feeds cannot satisfy requirements within physiological safety limits.')} Do not feed as final production ration."
-    elif rec_dmi_ratio < 0.95:
-        overall_status = "Ration incomplete"
-        overall_icon = "critical"
-        is_approved = False
-        is_provisional = True
-        approval_badge = "PROVISIONAL — RATION INCOMPLETE"
-        overall_reason = f"Ration incomplete: {safety_failure_reasons[0] if safety_failure_reasons else 'Selected feeds cannot meet total herd dry matter intake.'} Do not feed as final production ration."
-    elif not safety_gate_passed:
-        overall_status = "Ration needs adjustment"
-        overall_icon = "warning"
-        is_approved = False
-        is_provisional = True
-        approval_badge = "PROVISIONAL — ADJUSTMENT NEEDED"
-        overall_reason = " • ".join(safety_failure_reasons[:4])
+        is_provisional = False
+        approval_badge = "UNBALANCED"
+        suppress_feeding_instructions = True
+        overall_reason = f"UNBALANCED: One or more mandatory safety gates failed: {safety_failure_reasons[0] if safety_failure_reasons else 'Selected feeds cannot form a balanced ration.'} Feeding instructions are suppressed until the ration is corrected."
     else:
-        overall_status = "Ration well balanced"
+        overall_status = "BALANCED"
         overall_icon = "ok"
         is_approved = True
         is_provisional = False
-        approval_badge = "APPROVED — WELL BALANCED"
-        overall_reason = "All 8 physiological safety gates passed: DMI, ME, CP, NDF, Ca, P, safe ingredient limits (conc <= 40%), animal-farm consistency, and water are all within accepted scientific ranges."
+        approval_badge = "BALANCED"
+        suppress_feeding_instructions = False
+        overall_reason = "All 8 physiological safety gates passed: DMI, ME, CP, NDF, Ca, P, safe ingredient limits, animal-farm consistency, and water are all within accepted scientific ranges."
 
     practical_report["overallResult"] = {
         "status": overall_status,
@@ -2092,11 +2127,13 @@ def calculate_feed_nutrition(req: NutritionRequest):
         "reason": overall_reason,
         "isApproved": is_approved,
         "isProvisional": is_provisional,
-        "approvalBadge": approval_badge
+        "approvalBadge": approval_badge,
+        "suppressFeedingInstructions": suppress_feeding_instructions
     }
     practical_report["isApproved"] = is_approved
     practical_report["isProvisional"] = is_provisional
     practical_report["approvalBadge"] = approval_badge
+    practical_report["suppressFeedingInstructions"] = suppress_feeding_instructions
     practical_report["safetyGate"] = {
         "passed": safety_gate_passed,
         "status": overall_status,
@@ -2203,7 +2240,8 @@ def calculate_feed_nutrition(req: NutritionRequest):
         total_dmi_kg=recommended_total_dm_kg,
         total_cp_supplied_g=round(recommended_total_cp_kg * 1000.0, 1),
         total_milk_liters=total_act_milk,
-        herd_count=len(all_solved_animals)
+        herd_count=len(all_solved_animals),
+        is_ration_balanced=safety_gate_passed
     )
     practical_report["ecoMetrics"] = eco_metrics
     practical_report["totalEnergyMjMe"] = round(recommended_total_me_mcal * 4.184, 1)

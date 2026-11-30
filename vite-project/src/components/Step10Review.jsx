@@ -1652,6 +1652,52 @@ export default function Step10Review({
 
               {/* SIMPLE PLAIN-ENGLISH FEEDING GUIDE */}
               {(() => {
+                const isSuppressed = Boolean(
+                  calcResult.practicalFeedingReport?.suppressFeedingInstructions ||
+                  calcResult.practicalFeedingReport?.approvalBadge === 'UNBALANCED' ||
+                  calcResult.practicalFeedingReport?.overallResult?.approvalBadge === 'UNBALANCED'
+                );
+
+                if (isSuppressed) {
+                  return (
+                    <div style={{
+                      background: '#fef2f2',
+                      border: '2px solid #ef4444',
+                      borderRadius: '16px',
+                      padding: '22px 24px',
+                      marginBottom: '22px',
+                      boxShadow: '0 4px 14px rgba(239, 68, 68, 0.08)'
+                    }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '14px', marginBottom: '12px' }}>
+                        <div style={{ width: '40px', height: '40px', borderRadius: '12px', background: '#fee2e2', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                          <AlertTriangle size={24} color="#dc2626" />
+                        </div>
+                        <div>
+                          <h4 style={{ margin: 0, fontSize: '1.15rem', fontWeight: 900, color: '#991b1b' }}>
+                            {currentLang === 'ta' ? 'செயல்பாட்டு தீவன வழிமுறைகள் நிறுத்தி வைக்கப்பட்டுள்ளன (UNBALANCED)' : 'ACTIONABLE FEEDING INSTRUCTIONS SUPPRESSED (UNBALANCED)'}
+                          </h4>
+                          <span style={{ fontSize: '0.825rem', color: '#b91c1c', fontWeight: 600 }}>
+                            {currentLang === 'ta' ? 'தீவன விகிதம் பாதுகாப்பு விதிகளை பூர்த்தி செய்யவில்லை. விலங்குகளுக்கு உணவளிப்பதற்கு முன் சரிசெய்யவும்.' : 'Mandatory nutritional safety gates failed. This ration must not be fed to livestock as-is.'}
+                          </span>
+                        </div>
+                      </div>
+                      <p style={{ margin: '0 0 14px', color: '#7f1d1d', fontSize: '0.9rem', lineHeight: 1.5 }}>
+                        {calcResult.practicalFeedingReport?.overallResult?.reason || 'Critical physiological constraints violated.'}
+                      </p>
+                      <div style={{ background: '#ffffff', borderRadius: '10px', padding: '12px 16px', border: '1px solid #fecaca' }}>
+                        <strong style={{ color: '#991b1b', fontSize: '0.85rem', display: 'block', marginBottom: '6px' }}>
+                          {currentLang === 'ta' ? 'தோல்வியடைந்த பாதுகாப்பு காரணங்கள் & சரிசெய்யும் வழிகள்:' : 'Identified Safety Gate Failures & Corrective Actions:'}
+                        </strong>
+                        <ul style={{ margin: 0, paddingLeft: '20px', color: '#b91c1c', fontSize: '0.825rem', lineHeight: 1.6 }}>
+                          {(calcResult.practicalFeedingReport?.safetyGate?.failureReasons || []).map((reason, rIdx) => (
+                            <li key={rIdx}>{reason}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    </div>
+                  );
+                }
+
                 const recs = calcResult.practicalFeedingReport?.todayRecommendations || [];
                 const shortages = recs.filter(r => {
                   const userKg = r.userProvidedKg !== undefined ? Number(r.userProvidedKg) : (Number(selectedFeeds?.find(f => f.name?.toLowerCase() === r.name?.toLowerCase())?.quantityKg) || 0);
@@ -2264,18 +2310,34 @@ export default function Step10Review({
 
               {/* Eco & Sustainability Impact Card (NZ Overseer & Fonterra Standards) */}
               {(() => {
-                const eco = calcResult.ecoMetrics || calcResult.practicalFeedingReport?.ecoMetrics || {
-                  nitrogenLeachingRisk: 'Low',
-                  dietCpPct: 15.4,
-                  nRiskColor: '#16a34a',
-                  nRiskBadgeBg: '#dcfce7',
-                  nRiskDescription: 'Optimal dietary crude protein balance (15.4% CP). Supplementing lush pasture with Maize Silage dilutes urinary nitrogen, keeping leaching risk minimal.',
+                const isRationUnbalanced = Boolean(
+                  calcResult.practicalFeedingReport?.suppressFeedingInstructions ||
+                  calcResult.practicalFeedingReport?.approvalBadge === 'UNBALANCED'
+                );
+                const rawEco = calcResult.ecoMetrics || calcResult.practicalFeedingReport?.ecoMetrics;
+                const eco = isRationUnbalanced ? {
+                  nitrogenLeachingRisk: 'Unassessed',
+                  dietCpPct: rawEco?.dietCpPct || 0,
+                  nRiskColor: '#64748b',
+                  nRiskBadgeBg: '#f1f5f9',
+                  nRiskDescription: 'Ration is UNBALANCED. Nitrogen partitioning and leaching dynamics cannot be validated on unbalanced rations.',
+                  methaneGramsPerKgDm: 0.0,
+                  fonterraTier1Eligible: false,
+                  fonterraStatus: 'Certification Not Applicable (Ration Unbalanced)',
+                  fonterraBadge: 'Unbalanced',
+                  fonterraDescription: 'Environmental certifications and methane claims require an approved balanced ration.'
+                } : (rawEco || {
+                  nitrogenLeachingRisk: 'Moderate',
+                  dietCpPct: 15.0,
+                  nRiskColor: '#d97706',
+                  nRiskBadgeBg: '#fef3c7',
+                  nRiskDescription: 'Standard domestic feeding. Pastoral models apply to certified pasture grazing.',
                   methaneGramsPerKgDm: 21.6,
-                  fonterraTier1Eligible: true,
-                  fonterraStatus: 'Fonterra Tier 1 Eligible',
-                  fonterraBadge: 'Eligible',
-                  fonterraDescription: 'Meets Fonterra GHG efficiency benchmark and sustainable pasture-supplement balance (The Co-operative Difference standard).'
-                };
+                  fonterraTier1Eligible: false,
+                  fonterraStatus: 'Domestic Stall System',
+                  fonterraBadge: 'Domestic',
+                  fonterraDescription: 'Standard stall-fed domestic herd. Fonterra Tier 1 applies to accredited New Zealand pastoral dairy systems.'
+                });
 
                 return (
                   <div className="eco-impact-card" style={{

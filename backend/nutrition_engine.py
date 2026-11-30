@@ -250,6 +250,197 @@ def load_mineral_dataset():
                     pass
     return pd.DataFrame()
 
+
+def get_central_feed_mineral_specs(feed_name: str, category: str = "", custom_dm: Optional[float] = None) -> Dict[str, Any]:
+    """
+    Single Central Source of Truth for Feed Mineral Specifications.
+    Reads exclusively from consolidated_minerals.dat with deterministic forage vs grain disambiguation.
+    Guarantees 100% mathematical consistency across individual animals, herd totals, summary, and detailed reports.
+    """
+    df = load_mineral_dataset()
+    name_clean = str(feed_name).strip()
+    name_l = name_clean.lower()
+    cat_l = str(category).strip().lower()
+
+    # Determine whether feed is forage/roughage or concentrate/grain
+    is_forage = (
+        any(w in name_l for w in ["fodder", "silage", "grass", "straw", "bhoosa", "hay", "tops", "stover", "kadbi", "haulm", "pasture", "clover", "lucerne", "berseem", "napier", "azolla"]) or
+        ("green" in cat_l or "dry" in cat_l or "roughage" in cat_l)
+    )
+    is_conc = (
+        "concentrate" in cat_l or
+        any(w in name_l for w in ["cake", "meal", "pellet", "bran", "middlings", "grain", "pke", "molasses", "concentrate"])
+    )
+
+    matched_row = None
+    if not df.empty and "Ingredient" in df.columns:
+        # Pass 1: Exact match (case-insensitive)
+        for _, r in df.iterrows():
+            ing = str(r["Ingredient"]).strip().lower()
+            if ing == name_l:
+                matched_row = r
+                break
+
+        # Pass 2: Token / Prefix match with forage vs grain guard
+        if matched_row is None:
+            for _, r in df.iterrows():
+                ing = str(r["Ingredient"]).strip().lower()
+                # If searching for forage, DO NOT match pure grain rows
+                if is_forage and ing in ["maize", "sorghum", "wheat", "barley", "oats", "rice", "bajra", "rye"]:
+                    continue
+                if ing in name_l or name_l in ing:
+                    matched_row = r
+                    break
+
+        # Pass 3: Scientific / Common name aliases
+        if matched_row is None and is_forage:
+            for _, r in df.iterrows():
+                ing = str(r["Ingredient"]).strip().lower()
+                if "maize" in name_l and ("zea mays" in ing or "silage" in ing):
+                    matched_row = r
+                    break
+                elif "sorghum" in name_l and "jowar" in ing:
+                    matched_row = r
+                    break
+                elif ("straw" in name_l or "bhoosa" in name_l) and ("paddy" in ing or "wheat" in ing or "grass hay" in ing):
+                    matched_row = r
+                    break
+
+    def _val(col, default_val=0.0):
+        if matched_row is not None and col in matched_row:
+            v = matched_row[col]
+            try:
+                if v is not None and str(v).strip() not in ["", "-", "nan", "None"]:
+                    fv = float(v)
+                    if not np.isnan(fv):
+                        return fv
+            except Exception:
+                pass
+        return default_val
+
+    # Standard fallback profiles (ICAR 2013 / Feedipedia)
+    if is_conc or "unconventional" in cat_l:
+        def_ca, def_p, def_mg, def_k, def_na, def_cl, def_s = 0.25, 0.65, 0.30, 1.20, 0.05, 0.10, 0.25
+        def_co, def_cu, def_i, def_fe, def_mn, def_se, def_zn, def_mo = 0.15, 12.0, 0.25, 200.0, 50.0, 0.20, 45.0, 1.2
+    elif "dry" in cat_l or any(w in name_l for w in ["straw", "bhoosa", "bagasse", "stover", "kadbi", "hay"]):
+        def_ca, def_p, def_mg, def_k, def_na, def_cl, def_s = 0.35, 0.12, 0.18, 1.30, 0.10, 0.25, 0.14
+        def_co, def_cu, def_i, def_fe, def_mn, def_se, def_zn, def_mo = 0.10, 4.5, 0.15, 380.0, 70.0, 0.14, 25.0, 0.7
+    else:  # Green / Wet fodder
+        def_ca, def_p, def_mg, def_k, def_na, def_cl, def_s = 0.45, 0.22, 0.25, 1.70, 0.08, 0.25, 0.16
+        def_co, def_cu, def_i, def_fe, def_mn, def_se, def_zn, def_mo = 0.12, 6.5, 0.20, 280.0, 48.0, 0.12, 32.0, 0.8
+
+    # Default DM
+    if custom_dm is not None and float(custom_dm) > 0:
+        dm_pct = float(custom_dm)
+    elif is_conc:
+        dm_pct = 88.0
+    elif "dry" in cat_l or any(w in name_l for w in ["straw", "bhoosa", "bagasse", "stover", "kadbi", "hay"]):
+        dm_pct = 88.0
+    else:
+        dm_pct = 22.0
+
+    return {
+        "ingredient": name_clean,
+        "matchedIngredient": str(matched_row["Ingredient"]) if matched_row is not None else name_clean,
+        "dmPct": dm_pct,
+        "caPct": _val("Ca (%)", def_ca),
+        "pPct": _val("P (%)", def_p),
+        "mgPct": _val("Mg (%)", def_mg),
+        "kPct": _val("K (%)", def_k),
+        "naPct": _val("Na (%)", def_na),
+        "clPct": _val("Cl (%)", def_cl),
+        "sPct": _val("S (%)", def_s),
+        "coPpm": _val("Co (ppm)", def_co),
+        "cuPpm": _val("Cu (ppm)", def_cu),
+        "iPpm": _val("I (ppm)", def_i),
+        "fePpm": _val("Fe (ppm)", def_fe),
+        "mnPpm": _val("Mn (ppm)", def_mn),
+        "sePpm": _val("Se (ppm)", def_se),
+        "znPpm": _val("Zn (ppm)", def_zn),
+        "moPpm": _val("Mo (ppm)", def_mo)
+    }
+
+
+def calculate_diet_minerals_central(feed_items: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """
+    Centrally calculates mineral supply in grams and milligrams from a list of feeds.
+    Formula: Mineral_supply_g = SUM(Ingredient_DM_kg * Mineral_g_per_kg_DM)
+    Guarantees 100% mathematical consistency across summary, detailed tables, and individual animals.
+    """
+    totals = {
+        "dmKg": 0.0,
+        "Ca_g": 0.0, "P_g": 0.0, "Mg_g": 0.0, "K_g": 0.0, "Na_g": 0.0, "Cl_g": 0.0, "S_g": 0.0,
+        "Co_mg": 0.0, "Cu_mg": 0.0, "I_mg": 0.0, "Fe_mg": 0.0, "Mn_mg": 0.0, "Se_mg": 0.0, "Zn_mg": 0.0, "Mo_mg": 0.0
+    }
+    per_feed_breakdown = []
+    for item in feed_items:
+        fname = item.get("name") or item.get("ingredient", "")
+        fcat = item.get("category", "")
+        as_fed = float(item.get("asFedKg") or item.get("quantityKg") or item.get("recommendedKg") or 0.0)
+        dm_pct = float(item.get("dmPct") or 0.0)
+        dm_kg = float(item.get("dmKg") or item.get("dmAllocatedKg") or (as_fed * dm_pct / 100.0 if dm_pct > 0 else 0.0))
+        if dm_kg <= 0.0 and as_fed > 0.0 and dm_pct > 0.0:
+            dm_kg = as_fed * (dm_pct / 100.0)
+
+        specs = get_central_feed_mineral_specs(fname, fcat, custom_dm=dm_pct if dm_pct > 0 else None)
+        totals["dmKg"] += dm_kg
+
+        ca_g = round(dm_kg * specs["caPct"] * 10.0, 2)
+        p_g = round(dm_kg * specs["pPct"] * 10.0, 2)
+        mg_g = round(dm_kg * specs["mgPct"] * 10.0, 2)
+        k_g = round(dm_kg * specs["kPct"] * 10.0, 2)
+        na_g = round(dm_kg * specs["naPct"] * 10.0, 2)
+        cl_g = round(dm_kg * specs["clPct"] * 10.0, 2)
+        s_g = round(dm_kg * specs["sPct"] * 10.0, 2)
+
+        co_mg = round(dm_kg * specs["coPpm"], 2)
+        cu_mg = round(dm_kg * specs["cuPpm"], 2)
+        i_mg = round(dm_kg * specs["iPpm"], 2)
+        fe_mg = round(dm_kg * specs["fePpm"], 2)
+        mn_mg = round(dm_kg * specs["mnPpm"], 2)
+        se_mg = round(dm_kg * specs["sePpm"], 2)
+        zn_mg = round(dm_kg * specs["znPpm"], 2)
+        mo_mg = round(dm_kg * specs["moPpm"], 2)
+
+        totals["Ca_g"] += ca_g
+        totals["P_g"] += p_g
+        totals["Mg_g"] += mg_g
+        totals["K_g"] += k_g
+        totals["Na_g"] += na_g
+        totals["Cl_g"] += cl_g
+        totals["S_g"] += s_g
+
+        totals["Co_mg"] += co_mg
+        totals["Cu_mg"] += cu_mg
+        totals["I_mg"] += i_mg
+        totals["Fe_mg"] += fe_mg
+        totals["Mn_mg"] += mn_mg
+        totals["Se_mg"] += se_mg
+        totals["Zn_mg"] += zn_mg
+        totals["Mo_mg"] += mo_mg
+
+        per_feed_breakdown.append({
+            "name": fname,
+            "category": fcat,
+            "asFedKg": round(as_fed, 2),
+            "dmKg": round(dm_kg, 2),
+            "dmPct": specs["dmPct"],
+            "caPct": specs["caPct"],
+            "pPct": specs["pPct"],
+            "caG": ca_g,
+            "pG": p_g,
+            "specs": specs
+        })
+
+    for k in totals:
+        totals[k] = round(totals[k], 1)
+
+    return {
+        "totals": totals,
+        "feedBreakdown": per_feed_breakdown
+    }
+
+
 def calculate_minerals_and_vitamins(
     dmi_kg: float, 
     curr_bw: float, 
@@ -323,69 +514,26 @@ def calculate_minerals_and_vitamins(
     vit_a_iu = round(110.0 * curr_bw if milk_yield <= 35 else 110.0 * curr_bw + 1000.0 * (milk_yield - 35))
     vit_e_iu = round(0.8 * curr_bw if milk_yield > 0 else 1.6 * curr_bw)
 
-    # 2. Compute Supplied amounts from feed
+    # 2. Compute Supplied amounts from feed using Central Mineral Engine
     supplied = {
         "Ca_g": 0.0, "P_g": 0.0, "Mg_g": 0.0, "K_g": 0.0, "Na_g": 0.0, "Cl_g": 0.0,
         "Cu_mg": 0.0, "Zn_mg": 0.0, "Mn_mg": 0.0, "Se_mg": 0.0, "Fe_mg": 0.0
     }
 
-    if selected_feeds and not minerals_df.empty and "Ingredient" in minerals_df.columns:
-        for f in selected_feeds:
-            fname = str(f.get("name", "")).strip().lower()
-            qty = float(f.get("asFedKg", f.get("quantityKg", 0.0)))
-            dm_kg = float(f.get("dmKg", qty * 0.25))
-
-            matched_row = None
-            # 1. Exact match first
-            for _, row in minerals_df.iterrows():
-                ing = str(row["Ingredient"]).strip().lower()
-                if ing == fname:
-                    matched_row = row
-                    break
-            # 2. Forage-specific match for silage/fodder/grass to avoid grain matches
-            if matched_row is None and any(w in fname for w in ["silage", "fodder", "grass", "pasture"]):
-                for _, row in minerals_df.iterrows():
-                    ing = str(row["Ingredient"]).strip().lower()
-                    if ("zea mays" in ing or "grass" in ing or "clover" in ing or "hay" in ing or "silage" in ing) and any(w in ing for w in fname.split()):
-                        matched_row = row
-                        break
-            # 3. Substring match
-            if matched_row is None:
-                for _, row in minerals_df.iterrows():
-                    ing = str(row["Ingredient"]).strip().lower()
-                    if ing in fname or fname in ing:
-                        matched_row = row
-                        break
-            
-            f_cat = str(f.get("category", "")).lower()
-            if "concentrate" in f_cat or "unconventional" in f_cat or "cake" in fname or "pellet" in fname or "bran" in fname:
-                def_ca, def_p, def_mg, def_k, def_na, def_cl = 0.25, 0.65, 0.30, 1.20, 0.05, 0.10
-            elif "dry" in f_cat or "straw" in fname or "bagasse" in fname or "hay" in fname or "stover" in fname:
-                def_ca, def_p, def_mg, def_k, def_na, def_cl = 0.35, 0.15, 0.18, 1.10, 0.08, 0.25
-            else: # green
-                def_ca, def_p, def_mg, def_k, def_na, def_cl = 0.45, 0.25, 0.22, 1.80, 0.08, 0.20
-
-            def safe_val(col, default=0.0):
-                if matched_row is not None and col in matched_row:
-                    try:
-                        v = float(matched_row[col])
-                        return v if not np.isnan(v) else default
-                    except Exception:
-                        return default
-                return default
-
-            supplied["Ca_g"] += dm_kg * safe_val("Ca (%)", def_ca) * 10.0
-            supplied["P_g"] += dm_kg * safe_val("P (%)", def_p) * 10.0
-            supplied["Mg_g"] += dm_kg * safe_val("Mg (%)", def_mg) * 10.0
-            supplied["K_g"] += dm_kg * safe_val("K (%)", def_k) * 10.0
-            supplied["Na_g"] += dm_kg * safe_val("Na (%)", def_na) * 10.0
-            supplied["Cl_g"] += dm_kg * safe_val("Cl (%)", def_cl) * 10.0
-
-            supplied["Cu_mg"] += dm_kg * safe_val("Cu (ppm)", 10.0)
-            supplied["Zn_mg"] += dm_kg * safe_val("Zn (ppm)", 35.0)
-            supplied["Mn_mg"] += dm_kg * safe_val("Mn (ppm)", 40.0)
-            supplied["Se_mg"] += dm_kg * safe_val("Se (ppm)", 0.2)
-            supplied["Fe_mg"] += dm_kg * safe_val("Fe (ppm)", 250.0)
+    if selected_feeds:
+        diet_min = calculate_diet_minerals_central(selected_feeds)
+        tot_m = diet_min["totals"]
+        supplied["Ca_g"] = tot_m.get("Ca_g", 0.0)
+        supplied["P_g"] = tot_m.get("P_g", 0.0)
+        supplied["Mg_g"] = tot_m.get("Mg_g", 0.0)
+        supplied["K_g"] = tot_m.get("K_g", 0.0)
+        supplied["Na_g"] = tot_m.get("Na_g", 0.0)
+        supplied["Cl_g"] = tot_m.get("Cl_g", 0.0)
+        supplied["Cu_mg"] = tot_m.get("Cu_mg", 0.0)
+        supplied["Zn_mg"] = tot_m.get("Zn_mg", 0.0)
+        supplied["Mn_mg"] = tot_m.get("Mn_mg", 0.0)
+        supplied["Se_mg"] = tot_m.get("Se_mg", 0.0)
+        supplied["Fe_mg"] = tot_m.get("Fe_mg", 0.0)
 
     # 3. Calcium & Phosphorus deficit and Mineral Mix balancing
     # Deficits from feed alone (or use exact reconciled feed values if provided)
@@ -535,11 +683,16 @@ FEED_ME_CONTENT = {
     "default": 2.0,
 }
 
-# Maximum inclusion limits (% of total DM) per feed type
+# Maximum inclusion limits (% of total DM) per feed type (ICAR 2013 / Feedipedia / NRC 2001)
 MAX_INCLUSION_PCT = {
-    "molasses": 10.0,          # Molasses: max 10% of total DM
-    "concentrate": 50.0,       # Concentrates: max 50% of total DM
-    "dry_roughage": 40.0,      # Dry roughage: max 40% of total DM
+    "molasses": 10.0,          # Molasses: max 10% of total DM (and max 1.0 kg fresh/head)
+    "concentrate": 40.0,       # Total Concentrates: max 40% of total DM to prevent SARA/acidosis
+    "dry_roughage": 35.0,      # Dry roughage general: max 35% of total DM
+    "bagasse": 15.0,           # Sugarcane bagasse: max 15% DM (lactating), max 20% DM (non-lactating)
+    "straw": 30.0,             # Paddy/Wheat straw: max 30% DM (lactating), max 35% DM (non-lactating)
+    "cottonseed": 15.0,        # Cottonseed cake: max 15% DM (gossypol safety)
+    "mustard": 10.0,           # Mustard/Rapeseed meal: max 10% DM (glucosinolates safety)
+    "pke": 25.0,               # Palm Kernel Expeller: max 25% DM
     "green_fodder": 100.0,     # Green fodder: no practical upper limit
     "unconventional": 15.0,    # Unconventional feeds: max 15% of total DM
     "default": 100.0,
@@ -595,23 +748,53 @@ def get_feed_me_mj_per_kg_dm(feed_name: str, feed_category: str = "") -> float:
     return round(get_feed_me_mcal_per_kg_dm(feed_name, feed_category) * 4.184, 1)
 
 
-def get_feed_max_inclusion_pct(feed_name: str, feed_category: str = "") -> float:
+def get_feed_max_inclusion_pct(feed_name: str, feed_category: str = "", animal_category: str = "") -> float:
     """
-    Returns maximum inclusion % of total DM for a given feed.
+    Returns scientifically validated maximum inclusion % of total DM for a given feed,
+    accounting for animal physiological category, antinutritional factors, and fiber characteristics.
     """
     name_lower = str(feed_name).lower()
     cat_lower = str(feed_category).lower()
-    
+    anim_cat = str(animal_category).lower()
+    is_milking = ("milk" in anim_cat or "lactat" in anim_cat)
+
+    # 1. Sugarcane bagasse (extreme lignin & low digestibility)
+    if "bagasse" in name_lower:
+        return 15.0 if is_milking else 20.0
+
+    # 2. Straws and low-digestibility crop residues
+    if any(w in name_lower for w in ['straw', 'paddy', 'bhoosa', 'stover', 'kadbi', 'haulm']):
+        return 30.0 if is_milking else 35.0
+
+    # 3. Cane molasses (soluble sugars & laxative limit)
     if "molasses" in name_lower:
-        return MAX_INCLUSION_PCT["molasses"]
-    elif any(w in name_lower for w in ['straw', 'paddy', 'bhoosa', 'hay', 'stover', 'kadbi', 'haulm']):
-        return MAX_INCLUSION_PCT["dry_roughage"]
-    elif 'concentrate' in cat_lower or any(w in name_lower for w in ['grain', 'bran', 'cake', 'meal', 'pellet']):
-        return MAX_INCLUSION_PCT["concentrate"]
-    elif 'unconventional' in cat_lower:
-        return MAX_INCLUSION_PCT["unconventional"]
-    else:
-        return MAX_INCLUSION_PCT["default"]
+        return 10.0
+
+    # 4. Cottonseed cake / meal (gossypol limits)
+    if "cottonseed" in name_lower:
+        return 15.0
+
+    # 5. Mustard / Rapeseed meal (glucosinolates & erucic acid)
+    if any(w in name_lower for w in ["mustard", "rapeseed", "toria"]):
+        return 10.0
+
+    # 6. Palm Kernel Expeller (PKE)
+    if "pke" in name_lower or "palm kernel" in name_lower:
+        return 25.0
+
+    # 7. Concentrates / Grains / Meals general
+    if 'concentrate' in cat_lower or any(w in name_lower for w in ['grain', 'bran', 'cake', 'meal', 'pellet']):
+        return 40.0
+
+    # 8. Unconventional feeds general
+    if 'unconventional' in cat_lower:
+        return 15.0
+
+    # 9. Other dry roughages
+    if 'dry' in cat_lower or 'hay' in name_lower:
+        return 35.0
+
+    return 100.0
 
 
 def classify_pregnancy_stage(preg_month: int) -> str:
@@ -892,12 +1075,7 @@ def calculate_individual_lactating_cow(
     total_nel_req = round(nel_maint + nel_milk + nel_growth + nel_activity, 2)
     total_me_mcal = round(total_nel_req / 0.66, 2)
 
-    # 2. Crude Protein (g CP/day)
-    maint_cp_g = (mp_coeff * (bw ** 0.75)) / 0.64
-    milk_cp_g = milk_yield * (85.0 * (1.0 + 0.08 * (milk_fat_pct - 4.0)))
-    total_cp_g = round(maint_cp_g + milk_cp_g + cp_growth_g, 1)
-
-    # 3. Dry Matter Intake (kg DM/day) — NASEM 2021 Eq. 2-1
+# 3. Dry Matter Intake (kg DM/day) — NASEM 2021 Eq. 2-1
     dmi_cap = calculate_nasem_dmi(
         category="milking",
         bw=bw,
@@ -908,6 +1086,17 @@ def calculate_individual_lactating_cow(
         dim=dim,
         is_first_lactation=is_first_lactation
     )
+
+    # 2. Crude Protein (g CP/day) strictly following ICAR 2013 / NASEM 2021
+    # ICAR 2013 maintenance CP: 4.23 g CP / kg W^0.75 for Zebu, 4.50 for crossbred
+    base_cp_coeff = 4.50 if nem_coeff >= 0.078 else 4.23
+    maint_cp_g = base_cp_coeff * (bw ** 0.75)
+    # Milk CP: 82.0 g CP / kg milk adjusted for fat percentage
+    milk_cp_g = milk_yield * (82.0 * (1.0 + 0.08 * (milk_fat_pct - 4.0)))
+    growth_cp_g = 180.0 if is_first_lactation else 0.0
+    # Minimum dietary CP density of 11.5% DMI for productive rumen microbial synthesis
+    total_cp_g = round(max(maint_cp_g + milk_cp_g + growth_cp_g, dmi_cap * 115.0), 1)
+    total_dcp_g = round(total_cp_g * 0.62, 1)
 
     # 4. Factorial Minerals (NASEM 2021)
     # Absorbed Ca: maintenance = 0.90 * DMI, milk = 1.22 * Milk, growth = 2.5 g
@@ -937,6 +1126,7 @@ def calculate_individual_lactating_cow(
         "meMcal": total_me_mcal,
         "nelMcal": total_nel_req,
         "cpG": total_cp_g,
+        "dcpG": total_dcp_g,
         "caG": ca_req_g,
         "pG": p_req_g,
         "fwiL": fwi_l,
@@ -985,10 +1175,6 @@ def calculate_individual_pregnant_cow(
     total_nel_req = round(nel_maint + nel_gest + nel_growth + nel_activity, 2)
     total_me_mcal = round(total_nel_req / 0.66, 2)
 
-    # 2. Crude Protein (g CP/day)
-    maint_cp_g = (mp_coeff * (bw ** 0.75)) / 0.64
-    total_cp_g = round(maint_cp_g + cp_gest_g + cp_growth_g, 1)
-
     # 3. Dry Matter Intake (kg DM/day) — NASEM 2021
     dmi_cap = calculate_nasem_dmi(
         category="pregnant",
@@ -998,6 +1184,20 @@ def calculate_individual_pregnant_cow(
         day_gest=day_gest,
         is_heifer=is_heifer
     )
+
+    # 2. Crude Protein (g CP/day) — ICAR 2013 / NASEM 2021
+    base_cp_coeff = 4.50 if nem_coeff >= 0.078 else 4.23
+    maint_cp_g = base_cp_coeff * (bw ** 0.75)
+    if preg_month >= 9:
+        gest_cp_boost = 380.0
+    elif preg_month == 8:
+        gest_cp_boost = 280.0
+    elif preg_month == 7:
+        gest_cp_boost = 180.0
+    else:
+        gest_cp_boost = 60.0
+    total_cp_g = round(max(maint_cp_g + max(cp_gest_g, gest_cp_boost) + cp_growth_g, dmi_cap * 105.0), 1)
+    total_dcp_g = round(total_cp_g * 0.60, 1)
 
     # 4. Factorial Minerals (NASEM 2021)
     ca_maint_abs = 0.90 * dmi_cap
@@ -1023,6 +1223,7 @@ def calculate_individual_pregnant_cow(
         "meMcal": total_me_mcal,
         "nelMcal": total_nel_req,
         "cpG": total_cp_g,
+        "dcpG": total_dcp_g,
         "caG": ca_req_g,
         "pG": p_req_g,
         "fwiL": fwi_l,
@@ -1065,16 +1266,19 @@ def calculate_individual_heifer(
     total_nel_req = round(nel_maint + nel_growth + nel_activity, 2)
     total_me_mcal = round(total_nel_req / 0.66, 2)
 
-    # 2. Crude Protein (g CP/day)
-    maint_cp_g = (mp_coeff * (bw ** 0.75)) / 0.64
-    total_cp_g = round(maint_cp_g + cp_growth_g, 1)
-
     # 3. Dry Matter Intake (kg DM/day) — NASEM 2021 Eq. 2-3
     dmi_cap = calculate_nasem_dmi(
         category="heifer",
         bw=bw,
         mature_bw=mat_bw
     )
+
+    # 2. Crude Protein (g CP/day) — ICAR 2013 (Growing Heifers requirement: 11.5–12.5% dietary CP)
+    base_cp_coeff = 4.50 if nem_coeff >= 0.078 else 4.23
+    maint_cp_g = base_cp_coeff * (bw ** 0.75)
+    growth_cp_val = max(cp_growth_g, target_adg_kg * 320.0)
+    total_cp_g = round(max(maint_cp_g + growth_cp_val, dmi_cap * 115.0), 1)
+    total_dcp_g = round(total_cp_g * 0.62, 1)
 
     # 4. Factorial Minerals (NASEM 2021)
     ca_req_g = round(max(18.0, ((0.90 * dmi_cap) + 4.5) / 0.40), 1)
@@ -1095,6 +1299,7 @@ def calculate_individual_heifer(
         "meMcal": total_me_mcal,
         "nelMcal": total_nel_req,
         "cpG": total_cp_g,
+        "dcpG": total_dcp_g,
         "caG": ca_req_g,
         "pG": p_req_g,
         "fwiL": fwi_l,
@@ -1129,8 +1334,12 @@ def calculate_individual_dry_cow(
     total_nel_req = round(nel_maint + nel_activity, 2)
     total_me_mcal = round(total_nel_req / 0.66, 2)
 
-    total_cp_g = round((mp_coeff * (bw ** 0.75)) / 0.64 + 100.0, 1)
     dmi_cap = round(bw * 0.022, 2)
+    # ICAR 2013: Maintenance CP for resting dry cows (4.23 g/kg W^0.75 + 120g body tissue restoration)
+    base_cp_coeff = 4.50 if nem_coeff >= 0.078 else 4.23
+    maint_cp_g = (bw ** 0.75) * base_cp_coeff + 120.0
+    total_cp_g = round(max(maint_cp_g, dmi_cap * 95.0), 1)
+    total_dcp_g = round(total_cp_g * 0.58, 1)
 
     ca_req_g = round(max(25.0, (0.90 * dmi_cap) / 0.40), 1)
     p_req_g = round(max(18.0, (1.0 * dmi_cap + 0.0006 * bw) / 0.60), 1)
@@ -1149,6 +1358,7 @@ def calculate_individual_dry_cow(
         "meMcal": total_me_mcal,
         "nelMcal": total_nel_req,
         "cpG": total_cp_g,
+        "dcpG": total_dcp_g,
         "caG": ca_req_g,
         "pG": p_req_g,
         "fwiL": fwi_l,
@@ -1164,22 +1374,58 @@ def calculate_individual_bull(
     mp_coeff: float = 3.0,
     thi_threshold: float = 72.0,
     dmi_pct_bw: float = 0.022,
-    ambient_temp_c: float = 25.0
+    ambient_temp_c: float = 25.0,
+    purpose: str = "breeding",
+    work_hours: float = 0.0,
+    work_intensity: str = "medium"
 ) -> Dict[str, Any]:
     """
-    Computes requirements for an adult breeding or draught bull following NASEM 2021:
+    Computes requirements for adult breeding or working/draft bull following ICAR 2013 & NASEM 2021:
     - Maintenance NEL: 0.10 * BW^0.75 * 1.10 (bulls have ~10% higher basal metabolism)
+    - Draft work ME: ICAR 2013 (+15% for light, +30% for medium, +50% for heavy work)
+    - Draft work CP: ICAR 2013 (+60g CP per work hour)
+    - Breeding bull CP: Semen production and testicular maintenance (+150g CP, >=10.0% dietary CP)
     - DMI: 2.2% BW
     - Water: NASEM 2021 Eq. 9-3
     """
     bw = max(250.0, float(bw))
+    purpose_clean = str(purpose or "breeding").strip().lower()
+    is_draft = ("work" in purpose_clean or "draft" in purpose_clean or "draught" in purpose_clean)
+
+    # 1. Maintenance and Work Energy (ME & NEL)
     nel_maint = 0.10 * (bw ** 0.75) * 1.10
     nel_activity = 0.0026 * bw * max(0.0, float(walking_km)) * 0.66
-    total_nel_req = round(nel_maint + nel_activity, 2)
-    total_me_mcal = round(total_nel_req / 0.66, 2)
 
-    total_cp_g = round(((mp_coeff * 1.10) * (bw ** 0.75)) / 0.64, 1)
-    dmi_cap = round(bw * 0.022, 2)
+    if is_draft:
+        wh = max(1.0, float(work_hours)) if work_hours > 0 else 4.0
+        # ICAR 2013 draft energy: Light (2-4h: +15%), Medium (4-6h: +30%), Heavy (>6h: +50%)
+        if wh > 6.0 or "heavy" in str(work_intensity).lower():
+            work_mult = 0.50
+        elif wh >= 4.0 or "medium" in str(work_intensity).lower():
+            work_mult = 0.30
+        else:
+            work_mult = 0.15
+        nel_work = nel_maint * work_mult
+        total_nel_req = round(nel_maint + nel_work + nel_activity, 2)
+        total_me_mcal = round(total_nel_req / 0.66, 2)
+
+        dmi_cap = round(bw * 0.023, 2)
+        base_cp_coeff = 4.50 if nem_coeff >= 0.078 else 4.23
+        work_cp_g = wh * 60.0
+        maint_cp_g = (bw ** 0.75) * base_cp_coeff + work_cp_g
+        total_cp_g = round(max(maint_cp_g, dmi_cap * 105.0), 1)
+        total_dcp_g = round(total_cp_g * 0.60, 1)
+    else:
+        # Breeding Bull: active reproduction & physical fitness
+        nel_breeding = nel_maint * 0.08
+        total_nel_req = round(nel_maint + nel_breeding + nel_activity, 2)
+        total_me_mcal = round(total_nel_req / 0.66, 2)
+
+        dmi_cap = round(bw * 0.022, 2)
+        base_cp_coeff = 4.80
+        maint_cp_g = (bw ** 0.75) * base_cp_coeff + 150.0
+        total_cp_g = round(max(maint_cp_g, dmi_cap * 100.0), 1)
+        total_dcp_g = round(total_cp_g * 0.60, 1)
 
     ca_req_g = round(max(28.0, (0.90 * dmi_cap) / 0.40), 1)
     p_req_g = round(max(20.0, (1.0 * dmi_cap + 0.0006 * bw) / 0.60), 1)
@@ -1198,6 +1444,7 @@ def calculate_individual_bull(
         "meMcal": total_me_mcal,
         "nelMcal": total_nel_req,
         "cpG": total_cp_g,
+        "dcpG": total_dcp_g,
         "caG": ca_req_g,
         "pG": p_req_g,
         "fwiL": fwi_l
@@ -2041,6 +2288,19 @@ def optimize_joint_farm_ration(
             A_ub.append(row_dry_max)
             b_ub.append(0.0)
 
+        # (f2) Ingredient-Specific Safe Inclusion Constraints (Issue 4)
+        for k, f in enumerate(feeds):
+            max_pct = get_feed_max_inclusion_pct(f["name"], f.get("category", ""), a.get("category", ""))
+            if max_pct < 95.0:
+                max_frac = max_pct / 100.0
+                # x_{j,k} - max_frac * sum_{k'} x_{j,k'} <= 0
+                row_ing_cap = [0.0] * n_vars
+                for kp in range(k_feeds):
+                    row_ing_cap[get_var_idx(j, kp)] = -max_frac
+                row_ing_cap[get_var_idx(j, k)] += 1.0
+                A_ub.append(row_ing_cap)
+                b_ub.append(0.0)
+
         # (g) Dietary NDF Upper Bound: Prevent excessive roughage / gut fill
         # High producing milking cows (>=10L): NDF <= 48.0%
         # Moderate/low producing cows (<10L): NDF <= 52.0%
@@ -2781,67 +3041,24 @@ def calculate_pdf_kt_formulation(
         feed_me_mcal = feed_dm_kg * me_density
         feed_nel_mcal = feed_me_mcal * 0.66
 
-        # Match Minerals from consolidated_minerals.dat
-        matched_mineral_row = None
-        if not minerals_df.empty and "Ingredient" in minerals_df.columns:
-            for _, r in minerals_df.iterrows():
-                ing = str(r["Ingredient"]).strip().lower()
-                if ing in f_lower or f_lower in ing:
-                    matched_mineral_row = r
-                    break
-        
-        def get_min(col_name, default_pct=0.0):
-            if matched_mineral_row is not None and col_name in matched_mineral_row:
-                try:
-                    val = float(matched_mineral_row[col_name])
-                    if not np.isnan(val):
-                        return val
-                except Exception:
-                    pass
-            return default_pct
+        # Match Minerals from Single Central Engine (consolidated_minerals.dat)
+        min_specs = get_central_feed_mineral_specs(fname, cat, custom_dm=custom_dm)
+        feed_ca_g = feed_dm_kg * min_specs["caPct"] * 10.0
+        feed_p_g = feed_dm_kg * min_specs["pPct"] * 10.0
+        feed_mg_g = feed_dm_kg * min_specs["mgPct"] * 10.0
+        feed_k_g = feed_dm_kg * min_specs["kPct"] * 10.0
+        feed_na_g = feed_dm_kg * min_specs["naPct"] * 10.0
+        feed_cl_g = feed_dm_kg * min_specs["clPct"] * 10.0
+        feed_s_g = feed_dm_kg * min_specs["sPct"] * 10.0
 
-        # Macro minerals (% on DM basis -> grams: DM_kg * % * 10)
-        if is_conc_cat:
-            def_ca, def_p, def_mg, def_k, def_na, def_cl, def_s = 0.25, 0.65, 0.30, 1.20, 0.05, 0.10, 0.25
-        elif feed_class == "Dry Fodder":
-            def_ca, def_p, def_mg, def_k, def_na, def_cl, def_s = 0.35, 0.15, 0.18, 1.10, 0.08, 0.25, 0.15
-        else: # Wet Fodder
-            def_ca, def_p, def_mg, def_k, def_na, def_cl, def_s = 0.45, 0.25, 0.22, 1.80, 0.08, 0.20, 0.18
-
-        ca_pct = get_min("Ca (%)", def_ca)
-        p_pct = get_min("P (%)", def_p)
-        mg_pct = get_min("Mg (%)", def_mg)
-        k_pct = get_min("K (%)", def_k)
-        na_pct = get_min("Na (%)", def_na)
-        cl_pct = get_min("Cl (%)", def_cl)
-        s_pct = get_min("S (%)", def_s)
-
-        feed_ca_g = feed_dm_kg * ca_pct * 10.0
-        feed_p_g = feed_dm_kg * p_pct * 10.0
-        feed_mg_g = feed_dm_kg * mg_pct * 10.0
-        feed_k_g = feed_dm_kg * k_pct * 10.0
-        feed_na_g = feed_dm_kg * na_pct * 10.0
-        feed_cl_g = feed_dm_kg * cl_pct * 10.0
-        feed_s_g = feed_dm_kg * s_pct * 10.0
-
-        # Micro minerals (ppm = mg/kg DM -> mg: DM_kg * ppm)
-        co_ppm = get_min("Co (ppm)", 0.15)
-        cu_ppm = get_min("Cu (ppm)", 12.0)
-        i_ppm = get_min("I (ppm)", 0.25)
-        fe_ppm = get_min("Fe (ppm)", 250.0)
-        mn_ppm = get_min("Mn (ppm)", 50.0)
-        se_ppm = get_min("Se (ppm)", 0.20)
-        zn_ppm = get_min("Zn (ppm)", 40.0)
-        mo_ppm = get_min("Mo (ppm)", 1.2)
-
-        feed_co_mg = feed_dm_kg * co_ppm
-        feed_cu_mg = feed_dm_kg * cu_ppm
-        feed_i_mg = feed_dm_kg * i_ppm
-        feed_fe_mg = feed_dm_kg * fe_ppm
-        feed_mn_mg = feed_dm_kg * mn_ppm
-        feed_se_mg = feed_dm_kg * se_ppm
-        feed_zn_mg = feed_dm_kg * zn_ppm
-        feed_mo_mg = feed_dm_kg * mo_ppm
+        feed_co_mg = feed_dm_kg * min_specs["coPpm"]
+        feed_cu_mg = feed_dm_kg * min_specs["cuPpm"]
+        feed_i_mg = feed_dm_kg * min_specs["iPpm"]
+        feed_fe_mg = feed_dm_kg * min_specs["fePpm"]
+        feed_mn_mg = feed_dm_kg * min_specs["mnPpm"]
+        feed_se_mg = feed_dm_kg * min_specs["sePpm"]
+        feed_zn_mg = feed_dm_kg * min_specs["znPpm"]
+        feed_mo_mg = feed_dm_kg * min_specs["moPpm"]
 
         # Accumulate mineral totals
         mineral_totals["Ca_g"] += feed_ca_g
@@ -3333,7 +3550,8 @@ def calculate_eco_metrics(
     total_dmi_kg: float = 0.0,
     total_cp_supplied_g: float = 0.0,
     total_milk_liters: float = 0.0,
-    herd_count: int = 1
+    herd_count: int = 1,
+    is_ration_balanced: bool = True
 ) -> Dict[str, Any]:
     """
     Calculates New Zealand Pastoral Dairy Eco & Sustainability Metrics:
@@ -3343,10 +3561,10 @@ def calculate_eco_metrics(
        - Diluting pasture with Maize Silage (7.8% CP) and PKE (16% CP) drops diet CP to <= 16.5% -> Low Leaching Risk!
     2. Enteric Methane & Fonterra Tier 1 Eligibility:
        - Standard NZ Greenhouse Gas Inventory Tier 2 emission factor: ~21.6 g CH4 / kg DMI.
-       - Fonterra Co-operative Difference (Te Pūtake Tier 1 criteria):
-         * Low to moderate dietary CP avoiding excessive urinary N
-         * Enteric methane intensity <= 22.0 g CH4 / kg DMI
-         * PKE responsibly fed within safe supplement thresholds (<= 3.5 kg DM/cow/day).
+       - Fonterra Co-operative Difference (Te Pūtake Tier 1 criteria) requires:
+         * Scientifically balanced ration with mandatory safety checks passed.
+         * Accredited pastoral grazing or verified low-protein buffering.
+         * Enteric methane intensity <= 22.0 g CH4 / kg DMI.
     """
     dmi = max(0.1, float(total_dmi_kg or 0.0))
     herd_n = max(1, int(herd_count or 1))
@@ -3364,26 +3582,45 @@ def calculate_eco_metrics(
             tot_rec_dm += dm_kg
             fname = str(rec.get("name", "")).lower()
             if "ryegrass" in fname or "clover" in fname or "pasture" in fname:
-                cp_pct = 22.0
+                tot_cp_g += dm_kg * 220.0
+            elif "maize silage" in fname or "corn silage" in fname:
+                tot_cp_g += dm_kg * 78.0
             elif "pke" in fname or "palm kernel" in fname:
-                cp_pct = 16.0
-            elif "maize" in fname or "silage" in fname:
-                cp_pct = 7.8
+                tot_cp_g += dm_kg * 160.0
             else:
-                cp_pct = float(rec.get("cpPct", 15.0) or 15.0)
-            tot_cp_g += dm_kg * (cp_pct / 100.0) * 1000.0
-        if tot_rec_dm > 0:
-            diet_cp_pct = round((tot_cp_g / (tot_rec_dm * 1000.0)) * 100.0, 1)
-        else:
-            diet_cp_pct = 15.4
+                tot_cp_g += dm_kg * 120.0
+        diet_cp_pct = round((tot_cp_g / max(0.1, tot_rec_dm * 1000.0)) * 100.0, 1) if tot_rec_dm > 0 else 14.5
     else:
-        diet_cp_pct = 15.4
+        diet_cp_pct = 14.5
 
-    # Determine Nitrogen Leaching Risk
-    # In DairyNZ / Overseer models:
-    # <= 16.5% CP: Low leaching risk (urinary N output <= 180 g N/cow/day)
-    # 16.6% - 20.0% CP: Moderate leaching risk
-    # > 20.0% CP: High leaching risk (excess urea in urine patches)
+    # If ration is UNBALANCED, suppress environmental claims (Issue 8)
+    if not is_ration_balanced:
+        return {
+            "nitrogenLeachingRisk": "Unassessed",
+            "dietCpPct": diet_cp_pct,
+            "nRiskColor": "#64748b",
+            "nRiskBadgeBg": "#f1f5f9",
+            "nRiskDescription": "Ration is UNBALANCED. Nitrogen excretion dynamics and environmental metrics cannot be validated on unbalanced diets.",
+            "methaneGramsPerKgDm": 0.0,
+            "totalMethaneKgPerDay": 0.0,
+            "methanePerCowGrams": 0.0,
+            "fonterraTier1Eligible": False,
+            "fonterraStatus": "Not Applicable (Ration Unbalanced)",
+            "fonterraBadge": "Unbalanced",
+            "fonterraDescription": "Environmental criteria and methane certifications require an approved, physiologically balanced ration.",
+            "referenceFeedCostNzdPerTonneDm": REFERENCE_FEED_COST_NZD_PER_TONNE_DM
+        }
+
+    # Check whether diet actually utilizes pastoral / NZ feeds
+    has_pastoral_nz = False
+    if today_recommendations:
+        for rec in today_recommendations:
+            fname = str(rec.get("name", "")).lower()
+            if any(w in fname for w in ["ryegrass", "clover", "pke", "palm kernel", "pasture"]):
+                has_pastoral_nz = True
+                break
+
+    # Nitrogen Leaching Risk (DairyNZ Pastoral Nitrogen Model)
     if diet_cp_pct <= 16.5:
         n_risk = "Low"
         n_color = "#16a34a"  # Green
@@ -3398,20 +3635,29 @@ def calculate_eco_metrics(
         n_risk = "High"
         n_color = "#dc2626"  # Red
         n_badge_bg = "#fee2e2"
-        n_desc = f"High crude protein intake ({diet_cp_pct}% CP). Unsupplemented lush pasture creates high urinary N patch leaching."
+        n_desc = f"High crude protein intake ({diet_cp_pct}% CP). Lush pasture creates elevated urinary N patch leaching."
 
     # Enteric Methane (NZ National Inventory / DairyNZ Tier 2: 21.6 g CH4 / kg DMI)
     methane_g_per_kg_dmi = 21.6
     total_methane_kg_day = round((dmi * methane_g_per_kg_dmi) / 1000.0, 2)
     per_cow_methane_g = round((dmi * methane_g_per_kg_dmi) / herd_n, 0)
 
-    # Fonterra Tier 1 Eligibility (The Co-operative Difference standard)
-    # Tier 1 requires:
-    # 1. Low or Moderate N leaching risk (diet CP <= 18.0% with silage/PKE buffering)
-    # 2. Enteric methane yield <= 22.0 g CH4 / kg DMI
-    fonterra_eligible = (diet_cp_pct <= 18.0) and (methane_g_per_kg_dmi <= 22.0)
-    fonterra_status = "Fonterra Tier 1 Eligible" if fonterra_eligible else "Fonterra Review Required"
-    fonterra_badge = "Eligible" if fonterra_eligible else "Review"
+    # Fonterra Tier 1 Eligibility: Requires accredited pastoral feeds + balanced CP
+    if has_pastoral_nz and diet_cp_pct <= 18.0:
+        fonterra_eligible = True
+        fonterra_status = "Fonterra Tier 1 Eligible"
+        fonterra_badge = "Eligible"
+        fonterra_desc = "Meets Fonterra GHG efficiency benchmark and sustainable pasture-supplement balance (The Co-operative Difference standard)."
+    elif has_pastoral_nz:
+        fonterra_eligible = False
+        fonterra_status = "Fonterra Review Required"
+        fonterra_badge = "Review"
+        fonterra_desc = "Pastoral diet exceeds 18.0% CP. Recommend increasing Maize Silage to reduce urinary N and qualify for Tier 1."
+    else:
+        fonterra_eligible = False
+        fonterra_status = "Domestic System (Non-Pastoral)"
+        fonterra_badge = "Domestic"
+        fonterra_desc = "Standard stall-fed domestic ration. Fonterra Tier 1 applies to accredited New Zealand pastoral dairy systems."
 
     return {
         "nitrogenLeachingRisk": n_risk,
@@ -3425,6 +3671,6 @@ def calculate_eco_metrics(
         "fonterraTier1Eligible": fonterra_eligible,
         "fonterraStatus": fonterra_status,
         "fonterraBadge": fonterra_badge,
-        "fonterraDescription": "Meets Fonterra GHG efficiency benchmark and sustainable pasture-supplement balance (The Co-operative Difference standard).",
+        "fonterraDescription": fonterra_desc,
         "referenceFeedCostNzdPerTonneDm": REFERENCE_FEED_COST_NZD_PER_TONNE_DM
     }
