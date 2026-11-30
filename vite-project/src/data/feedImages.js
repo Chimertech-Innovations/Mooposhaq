@@ -10,6 +10,31 @@ export const CATEGORY_FALLBACK_IMAGES = {
 
 export const FEED_IMAGES = {
   // ==========================================
+  // NEW ZEALAND PASTURE & SUPPLEMENT FEEDS
+  // ==========================================
+  ryegrass_clover: {
+    id: 'ryegrass_clover',
+    name: 'Ryegrass / Clover (Pasture)',
+    category: 'Green Fodder',
+    image: 'https://images.unsplash.com/photo-1500937386664-56d1dfef3854?auto=format&fit=crop&w=600&q=80',
+    description: 'Cornerstone New Zealand dairy pasture (12.0 MJ ME/kg DM, 22% CP); succulent, high-energy perennial mix.'
+  },
+  pke_palm_kernel: {
+    id: 'pke_palm_kernel',
+    name: 'PKE (Palm Kernel Expeller)',
+    category: 'Concentrates',
+    image: 'https://images.unsplash.com/photo-1574323347407-f5e1ad6d020b?auto=format&fit=crop&w=600&q=80',
+    description: 'Safe, high-fiber supplementary feed (11.2 MJ ME/kg DM, 16% CP, 62% NDF) standard in NZ pastoral dairy.'
+  },
+  maize_silage: {
+    id: 'maize_silage',
+    name: 'Maize Silage',
+    category: 'Green Fodder',
+    image: 'https://images.unsplash.com/photo-1551754655-cd27e38d2076?auto=format&fit=crop&w=600&q=80',
+    description: 'High-energy starch forage (10.8 MJ ME/kg DM, 7.8% CP) diluting excess pasture N and reducing leaching.'
+  },
+
+  // ==========================================
   // 1. GREEN FODDERS (பசுந்தீவனம்)
   // ==========================================
   maize_fodder: {

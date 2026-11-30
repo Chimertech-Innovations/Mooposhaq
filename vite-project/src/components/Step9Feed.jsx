@@ -42,6 +42,11 @@ export default function Step9Feed({
 
 
   const defaultFeedCatalog = [
+    // ─── NEW ZEALAND PASTURE FEEDS & SUPPLEMENTS (PRIMARY) ──────────
+    { id: 'ryegrass_clover',     name: 'Ryegrass / Clover (Pasture)', category: 'Green Fodder',   dmPct: 18,   cpPct: 22.0, meMj: 12.0, defQty: 50, costNzd: 140 },
+    { id: 'maize_silage',        name: 'Maize Silage',                category: 'Green Fodder',   dmPct: 34,   cpPct: 7.8,  meMj: 10.8, defQty: 20, costNzd: 280 },
+    { id: 'pke_palm_kernel',     name: 'PKE (Palm Kernel Expeller)',   category: 'Concentrates',   dmPct: 90,   cpPct: 16.0, meMj: 11.2, defQty: 4,  costNzd: 420 },
+
     // ─── 1. GREEN FODDER ───────────────────────────────────────────
     { id: 'maize_fodder',        name: 'Maize Fodder',                category: 'Green Fodder',   dmPct: 22,   cpPct: 8.5,  defQty: 25 },
     { id: 'napier_grass',        name: 'Napier Grass / CO-4',          category: 'Green Fodder',   dmPct: 20,   cpPct: 9.0,  defQty: 25 },

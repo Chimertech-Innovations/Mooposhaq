@@ -5,6 +5,13 @@
  */
 
 export const FEED_TRANSLATIONS = {
+  // New Zealand Pasture & Supplement Feeds
+  'Ryegrass / Clover (Pasture)': { ta: 'ரைக்கிராஸ் / க்ளோவர் மேய்ச்சல் புல் (NZ)', en: 'Ryegrass / Clover (Pasture)' },
+  'Ryegrass / Clover': { ta: 'ரைக்கிராஸ் / க்ளோவர் மேய்ச்சல் புல் (NZ)', en: 'Ryegrass / Clover' },
+  'PKE (Palm Kernel Expeller)': { ta: 'பாம் கெர்னல் புண்ணாக்கு (PKE)', en: 'PKE (Palm Kernel Expeller)' },
+  'PKE (Palm Kernel)': { ta: 'பாம் கெர்னல் புண்ணாக்கு (PKE)', en: 'PKE (Palm Kernel)' },
+  'Maize Silage': { ta: 'மக்காச்சோள சைலேஜ் (NZ)', en: 'Maize Silage' },
+
   // 1. Green Fodder (பசுந்தீவனம்)
   'Maize Fodder': { ta: 'மக்காச்சோளத் தீவனம்', en: 'Maize Fodder' },
   'Napier Grass / CO-4': { ta: 'நேப்பியர் புல் / CO-4 (கம்பம்புல்)', en: 'Napier Grass / CO-4' },

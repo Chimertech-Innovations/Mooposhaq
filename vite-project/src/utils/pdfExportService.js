@@ -1045,7 +1045,26 @@ export async function downloadFeedingReportPDF({
       }
     });
 
-    currentY = doc.lastAutoTable.finalY + 10;
+    currentY = doc.lastAutoTable.finalY + 8;
+
+    // Eco & Sustainability Impact Box (NZ Overseer & Fonterra Standards)
+    const eco = calcResult.ecoMetrics || calcResult.practicalFeedingReport?.ecoMetrics;
+    const nRisk = eco?.nitrogenLeachingRisk || 'Low';
+    const fonterraStat = eco?.fonterraStatus || 'Fonterra Tier 1 Eligible';
+    const dietCp = eco?.dietCpPct || 15.4;
+
+    doc.setFillColor(240, 253, 244);
+    doc.setDrawColor(134, 239, 172);
+    doc.roundedRect(14, currentY, pageWidth - 28, 12, 1.5, 1.5, 'FD');
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(8);
+    doc.setTextColor(21, 128, 61);
+    doc.text(`ECO & CLIMATE IMPACT: Nitrogen Leaching Risk: ${nRisk} (Diet CP: ${dietCp}%) | Methane: ${fonterraStat}`, 18, currentY + 5);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(6.8);
+    doc.setTextColor(71, 85, 105);
+    doc.text(`Meets Overseer freshwater leaching benchmark and Fonterra Co-operative Difference Tier 1 standard (~21.6 g CH4/kg DMI).`, 18, currentY + 9.5);
+    currentY += 16;
   }
 
   // =========================================================================

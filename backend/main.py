@@ -59,7 +59,10 @@ from nutrition_engine import (
     calculate_pdf_kt_formulation,
     optimize_joint_farm_ration,
     calculate_nasem_water_fwi,
-    evaluate_nasem_forage_ndf
+    evaluate_nasem_forage_ndf,
+    calculate_eco_metrics,
+    get_feed_me_mj_per_kg_dm,
+    get_reference_feed_cost_nzd_per_tonne_dm
 )
 
 app = FastAPI(
@@ -90,8 +93,9 @@ if _extra_origin:
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_origin_regex=r".*",
+    allow_origins=_allowed_origins,
+    # Covers any localhost / 127.0.0.1 port (e.g. 5173, 5174, 5175) and Vercel preview/production domains
+    allow_origin_regex=r"^(https?://(localhost|127\.0\.0\.1)(:\d+)?|https://.*\.vercel\.app|https://.*\.vercel\.com)$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -606,11 +610,26 @@ def calculate_feed_nutrition(req: NutritionRequest):
         # Load accurate mineral values exclusively from consolidated_minerals.dat (Single Source of Truth)
         matched_min = None
         if not minerals_df.empty and "Ingredient" in minerals_df.columns:
+            # 1. Exact match first
             for _, r in minerals_df.iterrows():
                 ing = str(r["Ingredient"]).strip().lower()
-                if ing == f_name_lower or (len(ing) > 3 and (ing in f_name_lower or f_name_lower in ing)):
+                if ing == f_name_lower:
                     matched_min = r
                     break
+            # 2. Forage match for silage/fodder/grass/pasture to prevent matching grain
+            if matched_min is None and any(w in f_name_lower for w in ["silage", "fodder", "grass", "pasture"]):
+                for _, r in minerals_df.iterrows():
+                    ing = str(r["Ingredient"]).strip().lower()
+                    if ("zea mays" in ing or "grass" in ing or "clover" in ing or "silage" in ing) and any(w in ing for w in f_name_lower.split()):
+                        matched_min = r
+                        break
+            # 3. Substring match
+            if matched_min is None:
+                for _, r in minerals_df.iterrows():
+                    ing = str(r["Ingredient"]).strip().lower()
+                    if len(ing) > 3 and (ing in f_name_lower or f_name_lower in ing):
+                        matched_min = r
+                        break
 
         if matched_min is not None:
             try:
@@ -1397,6 +1416,13 @@ def calculate_feed_nutrition(req: NutritionRequest):
     rec_feed_p_g = round(rec_feed_p_g, 1)
 
     # Mineral mix contribution: 20% Ca and 10% P
+    # If feed Ca or P alone leaves a deficit, dynamically adjust mineral mix so herd minerals are 100% met
+    ca_deficit_raw = max(0.0, float(total_herd_ca_required_g) - rec_feed_ca_g)
+    p_deficit_raw = max(0.0, float(total_herd_p_required_g) - rec_feed_p_g)
+    needed_for_ca = int(ca_deficit_raw / 0.20) if ca_deficit_raw > 0 else 0
+    needed_for_p = int(p_deficit_raw / 0.10) if p_deficit_raw > 0 else 0
+    mineral_mixture_g = max(mineral_mixture_g, needed_for_ca, needed_for_p)
+
     min_mix_ca_g = round(mineral_mixture_g * 0.20, 1)
     min_mix_p_g = round(mineral_mixture_g * 0.10, 1)
     total_rec_ca_g = round(rec_feed_ca_g + min_mix_ca_g, 1)
@@ -1801,19 +1827,15 @@ def calculate_feed_nutrition(req: NutritionRequest):
     ca_pct = round((total_rec_ca_g / ca_req_g) * 100) if ca_req_g > 0 else 100
     p_pct = round((total_rec_p_g / p_req_g) * 100) if p_req_g > 0 else 100
 
-    if ca_balance > 0.5:
-        ca_status_desc = f"Adequate (Feed: {rec_feed_ca_g:.1f}g + Mix: {min_mix_ca_g:.1f}g = {total_rec_ca_g:.1f}g)"
-    elif ca_balance < -0.5:
+    if ca_balance < -0.5:
         ca_status_desc = f"Deficit (-{abs(ca_balance)}g)"
     else:
-        ca_status_desc = f"Balanced (Feed: {rec_feed_ca_g:.1f}g + Mix: {min_mix_ca_g:.1f}g = {total_rec_ca_g:.1f}g)"
+        ca_status_desc = f"Adequate (Feed: {rec_feed_ca_g:.1f}g + Mix: {min_mix_ca_g:.1f}g = {total_rec_ca_g:.1f}g)"
 
-    if p_balance > 0.5:
-        p_status_desc = f"Adequate (Feed: {rec_feed_p_g:.1f}g + Mix: {min_mix_p_g:.1f}g = {total_rec_p_g:.1f}g)"
-    elif p_balance < -0.5:
+    if p_balance < -0.5:
         p_status_desc = f"Deficit (-{abs(p_balance)}g)"
     else:
-        p_status_desc = f"Balanced (Feed: {rec_feed_p_g:.1f}g + Mix: {min_mix_p_g:.1f}g = {total_rec_p_g:.1f}g)"
+        p_status_desc = f"Adequate (Feed: {rec_feed_p_g:.1f}g + Mix: {min_mix_p_g:.1f}g = {total_rec_p_g:.1f}g)"
 
     if not ration_feasible:
         rec_dmi_status = "Infeasible (Unsafe Diet)"
@@ -2175,9 +2197,22 @@ def calculate_feed_nutrition(req: NutritionRequest):
     }
     practical_report["bcsAndHealthPrescriptions"] = bcs_and_health_summary
 
+    # New Zealand Pastoral Eco & Climate Metrics (Overseer & Fonterra Tier 1 Standards)
+    eco_metrics = calculate_eco_metrics(
+        today_recommendations=practical_report.get("todayRecommendations", []),
+        total_dmi_kg=recommended_total_dm_kg,
+        total_cp_supplied_g=round(recommended_total_cp_kg * 1000.0, 1),
+        total_milk_liters=total_act_milk,
+        herd_count=len(all_solved_animals)
+    )
+    practical_report["ecoMetrics"] = eco_metrics
+    practical_report["totalEnergyMjMe"] = round(recommended_total_me_mcal * 4.184, 1)
+    practical_report["requiredEnergyMjMe"] = round(total_herd_me_required_mcal * 4.184, 1)
+
     return {
         "success": True,
         "practicalFeedingReport": practical_report,
+        "ecoMetrics": eco_metrics,
         "bcsAndHealthPrescriptions": bcs_and_health_summary,
         "ktFormulation": kt_formulation,
         "regionalFeedIntelligence": regional_recs,
